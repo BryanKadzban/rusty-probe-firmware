@@ -9,13 +9,10 @@ mod app {
     use dap_rs::usb_device::class_prelude::*;
     use rp2040_hal::usb::UsbBus;
     use rtic_monotonics::rp2040::prelude::*;
-    use rusty_probe::{
-        leds::{LedManager, Vtarget},
-        serial::VirtualComPort,
-        setup::*,
-    };
+    use rusty_probe::{leds::LedManager, serial::VirtualComPort, setup::*};
 
     const VCP_QUEUE_SIZE: usize = 4096;
+    const BUS_PIRATE_QUEUE_SIZE: usize = 256;
 
     #[shared]
     struct Shared {
@@ -29,10 +26,8 @@ mod app {
     #[local]
     struct Local {
         dap_handler: DapHandler,
-        target_vcc: TargetVccReader,
-        translator_power: TranslatorPower,
-        target_power: TargetPower,
-        target_physically_connected: TargetPhysicallyConnected,
+        bus_pirate_p: bbqueue::Producer<'static, BUS_PIRATE_QUEUE_SIZE>,
+        bus_pirate_c: bbqueue::Consumer<'static, BUS_PIRATE_QUEUE_SIZE>,
     }
 
     #[init(local = [
@@ -40,19 +35,10 @@ mod app {
         delay: MaybeUninit<rusty_probe::systick_delay::Delay> = MaybeUninit::uninit(),
         usb_to_uart: bbqueue::BBBuffer<VCP_QUEUE_SIZE> = bbqueue::BBBuffer::new(),
         uart_to_usb: bbqueue::BBBuffer<VCP_QUEUE_SIZE> = bbqueue::BBBuffer::new(),
+        bus_pirate: bbqueue::BBBuffer<BUS_PIRATE_QUEUE_SIZE> = bbqueue::BBBuffer::new(),
     ])]
     fn init(cx: init::Context) -> (Shared, Local) {
-        let (
-            leds,
-            probe_usb,
-            dap_handler,
-            target_vcc,
-            translator_power,
-            target_power,
-            target_physically_connected,
-            vcp,
-            queues,
-        ) = setup(
+        let (leds, probe_usb, dap_handler, vcp, queues) = setup(
             cx.device,
             cx.core,
             cx.local.usb_bus,
@@ -61,7 +47,7 @@ mod app {
             cx.local.uart_to_usb,
         );
 
-        voltage_translator_control::spawn().ok();
+        let (bus_pirate_p, bus_pirate_c) = cx.local.bus_pirate.try_split().unwrap();
 
         #[cfg(feature = "defmt-bbq")]
         log_pump::spawn().ok();
@@ -76,10 +62,8 @@ mod app {
             },
             Local {
                 dap_handler,
-                target_vcc,
-                translator_power,
-                target_power,
-                target_physically_connected,
+                bus_pirate_p,
+                bus_pirate_c,
             },
         )
     }
@@ -87,42 +71,6 @@ mod app {
     #[task]
     async fn led_driver(_: led_driver::Context, mut leds: LedManager) {
         leds.run().await;
-    }
-
-    #[task(priority = 3, local = [target_vcc, translator_power, target_power, target_physically_connected])]
-    async fn voltage_translator_control(cx: voltage_translator_control::Context) {
-        loop {
-            // Set the voltage translators to track Target's VCC
-            let target_vcc_mv = cx.local.target_vcc.read_voltage_mv();
-
-            if target_vcc_mv > 1500 {
-                cx.local.translator_power.set_translator_vcc(target_vcc_mv);
-            } else {
-                if cx.local.target_physically_connected.target_detected() {
-                    // If there is no VCC detected use 3.3v.
-                    cx.local.translator_power.set_translator_vcc(3300);
-                } else {
-                    cx.local.translator_power.set_translator_vcc(0);
-                }
-            }
-
-            defmt::trace!("Tracking Target VCC at {} mV", target_vcc_mv);
-
-            if target_vcc_mv > 2500 {
-                LedManager::set_current_vtarget(Some(Vtarget::Voltage3V3));
-            } else if target_vcc_mv > 1500 {
-                LedManager::set_current_vtarget(Some(Vtarget::Voltage1V8));
-            } else {
-                if cx.local.target_physically_connected.target_detected() {
-                    // If there is no VCC detected use 3.3v.
-                    LedManager::set_current_vtarget(Some(Vtarget::Voltage3V3));
-                } else {
-                    LedManager::set_current_vtarget(None);
-                }
-            };
-
-            Mono::delay(100.millis()).await;
-        }
     }
 
     #[task(shared = [probe_usb])]
@@ -135,7 +83,7 @@ mod app {
         }
     }
 
-    #[task(binds = UART1_IRQ, priority = 2, shared = [ vcp, queues ])]
+    #[task(binds = UART0_IRQ, priority = 2, shared = [ vcp, queues ])]
     fn on_uart(mut ctx: on_uart::Context) {
         match ctx.shared.vcp.interrupt(
             &mut ctx.shared.queues,
@@ -146,32 +94,31 @@ mod app {
         }
     }
 
-    #[task(binds = USBCTRL_IRQ, priority = 2, shared = [ probe_usb, vcp, queues ])]
+    #[task(binds = USBCTRL_IRQ, priority = 2, shared = [ probe_usb, vcp, queues ], local = [bus_pirate_p])]
     fn on_usb(mut ctx: on_usb::Context) {
         let mut probe_usb = ctx.shared.probe_usb;
 
         probe_usb.lock(|probe_usb| {
-            if let Some(request) = probe_usb.interrupt(
+            match dap_handler::spawn(probe_usb.interrupt(
+                &mut ctx.local.bus_pirate_p,
                 &mut ctx.shared.queues,
-                rp2040_hal::pac::Interrupt::UART1_IRQ,
+                rp2040_hal::pac::Interrupt::UART0_IRQ,
                 |coding| {
                     ctx.shared
                         .vcp
                         .update_coding(coding, rp2040_hal::pac::Interrupt::UART1_IRQ)
                 },
-            ) {
-                match dap_handler::spawn(request) {
-                    Ok(_) => {}
-                    Err(_) => {
-                        defmt::info!("dap_handler already running, waiting for it to complete");
-                    }
+            )) {
+                Ok(_) => {}
+                Err(_) => {
+                    defmt::info!("dap_handler already running, waiting for it to complete");
                 }
             }
         });
     }
 
-    #[task(priority = 1, shared = [ probe_usb ], local = [dap_handler, resp_buf: [u8; 64] = [0; 64]])]
-    async fn dap_handler(ctx: dap_handler::Context, request: dap_rs::usb::Request) {
+    #[task(priority = 1, shared = [ probe_usb ], local = [dap_handler, resp_buf: [u8; 64] = [0; 64], bus_pirate_c])]
+    async fn dap_handler(ctx: dap_handler::Context, request: Option<dap_rs::usb::Request>) {
         use dap_rs::{dap::DapVersion, usb::Request};
 
         let mut probe_usb = ctx.shared.probe_usb;
@@ -179,23 +126,53 @@ mod app {
         let resp_buf = ctx.local.resp_buf;
 
         match request {
-            Request::DAP1Command((report, n)) => {
+            Some(Request::DAP1Command((report, n))) => {
                 let len = dap.process_command(&report[..n], resp_buf, DapVersion::V1);
 
                 if len > 0 {
                     probe_usb.lock(|probe_usb| probe_usb.dap1_reply(&resp_buf[..len]));
                 }
             }
-            Request::DAP2Command((report, n)) => {
+            Some(Request::DAP2Command((report, n))) => {
                 let len = dap.process_command(&report[..n], resp_buf, DapVersion::V2);
 
                 if len > 0 {
                     probe_usb.lock(|probe_usb| probe_usb.dap2_reply(&resp_buf[..len]));
                 }
             }
-            Request::Suspend => {
+            Some(Request::Suspend) => {
                 defmt::info!("Got USB suspend command");
                 dap.suspend();
+            }
+            None => {}
+        }
+
+        match ctx.local.bus_pirate_c.split_read() {
+            Ok(split_grant) => {
+                let mut iter = rusty_probe::usb::SplitGrantIterator::new(&split_grant);
+                let mut resp_buf = [0u8; 128 * 5];
+                probe_usb.lock(|probe_usb| {
+                    match probe_usb.handle_bus_pirate(&mut iter, &mut resp_buf, dap) {
+                        Err(b) => {
+                            defmt::warn!("Bus Pirate parse or execute error: {}", b);
+                            iter.next(); // consume it
+                        } // and keep looking
+                        Ok(None) => {
+                            // No full command; wait and retry from here
+                        }
+                        Ok(Some(len)) => {
+                            let _ = probe_usb.bus_pirate_reply(&resp_buf[..len]);
+                        }
+                    }
+                });
+                let to_release = split_grant.combined_len() - iter.len();
+                split_grant.release(to_release);
+            }
+            Err(bbqueue::Error::InsufficientSize) => {
+                // Nothing to do
+            }
+            Err(_) => {
+                defmt::unreachable!();
             }
         }
     }

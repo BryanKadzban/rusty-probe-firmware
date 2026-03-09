@@ -16,6 +16,7 @@ pub struct DebugInterface<'a, B: UsbBusTrait> {
     defmt_consumer: defmt_brtt::DefmtConsumer,
     #[cfg(feature = "defmt-bbq")]
     last_packet_size: usize,
+    packet_size: u16,
 }
 
 impl<'a, B: UsbBusTrait> DebugInterface<'a, B> {
@@ -33,6 +34,7 @@ impl<'a, B: UsbBusTrait> DebugInterface<'a, B> {
             defmt_consumer,
             #[cfg(feature = "defmt-bbq")]
             last_packet_size: 0,
+            packet_size,
         }
     }
 
@@ -42,6 +44,10 @@ impl<'a, B: UsbBusTrait> DebugInterface<'a, B> {
 
     pub fn read(&mut self, data: &mut [u8]) -> UsbResult<usize> {
         self.read_ep.read(data)
+    }
+
+    pub fn packet_size(&self) -> u16 {
+        self.packet_size
     }
 
     #[cfg(feature = "defmt-bbq")]
@@ -106,6 +112,66 @@ impl<B: UsbBusTrait> UsbClass<B> for DebugInterface<'_, B> {
     fn endpoint_in_complete(&mut self, addr: EndpointAddress) {
         if addr == self.write_ep.address() {
             self.pump_consumer();
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SplitGrantIterator<'a> {
+    iter1: core::slice::Iter<'a, u8>,
+    iter2: core::slice::Iter<'a, u8>,
+    swapped: bool,
+}
+
+impl<'a> SplitGrantIterator<'a> {
+    pub fn new<const N: usize>(grant: &'a bbqueue::SplitGrantR<'_, N>) -> Self {
+        let (slice1, slice2) = grant.bufs();
+        Self {
+            iter1: slice1.iter(),
+            iter2: slice2.iter(),
+            swapped: false,
+        }
+    }
+}
+
+impl<'a> Iterator for SplitGrantIterator<'a> {
+    type Item = u8;
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Self::Item> {
+        match (self.iter1.next(), self.swapped) {
+            (Some(&val), _) => Some(val),
+            (None, false) => {
+                core::mem::swap(&mut self.iter1, &mut self.iter2);
+                self.iter1.next().copied()
+            }
+            (None, true) => None,
+        }
+    }
+
+    #[inline(always)]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.iter1.len() + self.iter2.len();
+        (len, Some(len))
+    }
+}
+
+impl<'a> ExactSizeIterator for SplitGrantIterator<'a> {}
+
+pub enum BusPirateError {
+    WrongStart(u8),
+    Timeout,
+    I2cError(rp2040_hal::i2c::Error),
+}
+
+impl defmt::Format for BusPirateError {
+    fn format(&self, fmt: defmt::Formatter<'_>) {
+        match self {
+            BusPirateError::WrongStart(b) => defmt::write!(fmt, "WrongStart({})", b),
+            BusPirateError::Timeout => defmt::write!(fmt, "Timeout"),
+            BusPirateError::I2cError(e) => {
+                defmt::write!(fmt, "I2cError({:?})", defmt::Debug2Format(&e))
+            }
         }
     }
 }
@@ -195,8 +261,222 @@ impl ProbeUsb {
         }
     }
 
-    pub fn interrupt<F: FnOnce(&LineCoding), const N: usize>(
+    fn hex_val(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            _ => None,
+        }
+    }
+
+    fn hex_digit(b: u8) -> Option<u8> {
+        match b {
+            0x0..=0x9 => Some(b + b'0'),
+            0xa..=0xf => Some(b - 10 + b'A'),
+            _ => None,
+        }
+    }
+
+    fn run_or_timeout<F>(fut: F, cx: &mut core::task::Context) -> Result<(), BusPirateError>
+    where
+        F: core::future::Future<Output = Result<(), rp2040_hal::i2c::Error>>,
+    {
+        use crate::setup::Mono;
+        use core::pin::pin;
+        use core::task::Poll;
+        use rtic_monotonics::Monotonic;
+
+        let start_time = Mono::now();
+        let mut fut = pin!(fut);
+        loop {
+            match fut.as_mut().poll(cx) {
+                Poll::Ready(Ok(_)) => {
+                    break Ok(());
+                }
+                Poll::Ready(Err(r)) => {
+                    break Err(BusPirateError::I2cError(r));
+                }
+                Poll::Pending => {
+                    // 400 khz, 10 bits/byte, is 40 kbytes/sec,
+                    // so 5ms is enough to transfer 200 bytes
+                    if (Mono::now() - start_time).to_micros() > 5000 {
+                        break Err(BusPirateError::Timeout);
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_recv(
+        dap: &mut crate::setup::DapHandler,
+        addr: u8,
+        tx_buf: &[u8],
+        rx_buf: &mut [u8],
+    ) -> Result<(), BusPirateError> {
+        use crate::setup::DynPin;
+        use core::task::{Context, Waker};
+        use embedded_hal::digital::OutputPin;
+        use embedded_hal_async::i2c::I2c;
+        use rp2040_hal::gpio::{FunctionSioOutput, Pin, PullNone};
+        use rp2040_hal::{fugit, I2C};
+
+        let ctx = dap.mutable_deps();
+        let (i2c1, swdio, swclk, mut resets, cpu_frequency) = ctx.take_pins();
+
+        let cycles_per_usec = cpu_frequency / 1_000_000;
+
+        let mut swclk: Pin<_, FunctionSioOutput, PullNone> = swclk.take().into_pull_type();
+        swclk.set_low();
+        let mut swdio: Pin<_, FunctionSioOutput, PullNone> = swdio.take().into_pull_type();
+        swdio.set_low();
+        for _ in 0..8 {
+            cortex_m::asm::delay(cycles_per_usec * 2);
+            let clk = swclk.into_floating_input();
+            cortex_m::asm::delay(cycles_per_usec * 2);
+            swclk = clk.into_push_pull_output();
+        }
+        cortex_m::asm::delay(cycles_per_usec * 2);
+        let clk = swclk.into_floating_input();
+        cortex_m::asm::delay(cycles_per_usec);
+        let swdio = swdio.into_floating_input();
+        cortex_m::asm::delay(cycles_per_usec);
+        swclk = clk.into_push_pull_output();
+
+        let mut i2c = I2C::i2c1_with_external_pull_up(
+            i2c1,
+            swdio.into_function(),
+            swclk.into_function(),
+            fugit::HertzU32::from_raw(400_000),
+            &mut resets,
+            fugit::HertzU32::from_raw(cpu_frequency),
+        );
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let ret = if rx_buf.is_empty() {
+            Self::run_or_timeout(i2c.write(addr, tx_buf), &mut cx)
+        } else {
+            Self::run_or_timeout(i2c.write_read(addr, tx_buf, rx_buf), &mut cx)
+        };
+
+        let (i2c1, (sda, scl)) = i2c.free(&mut resets);
+
+        ctx.give_pins(
+            i2c1,
+            DynPin::Input(sda.into_floating_input().into_pull_type()),
+            DynPin::Input(scl.into_floating_input().into_pull_type()),
+            resets,
+        );
+
+        ret
+    }
+
+    // The error case here holds the first byte we saw that wasn't a start
+    pub fn handle_bus_pirate(
         &mut self,
+        buf: &mut (impl ExactSizeIterator<Item = u8> + Clone),
+        resp_buf: &mut [u8],
+        dap: &mut crate::setup::DapHandler,
+    ) -> Result<Option<usize>, BusPirateError> {
+        // Consume any leading whitespace
+        loop {
+            let mut peek = buf.clone();
+            match peek.next() {
+                Some(b' ') => *buf = peek,
+                Some(b'\t') => *buf = peek,
+                Some(b'\n') => *buf = peek,
+                Some(b'\r') => *buf = peek,
+                Some(b'[') => {
+                    break;
+                }
+                Some(x) => {
+                    return Err(BusPirateError::WrongStart(x));
+                }
+                None => {
+                    // We got to the end and only saw whitespace
+                    return Ok(None);
+                }
+            }
+        }
+        let mut rx_buf = [0u8; 64];
+        let mut rx_count = 0;
+        let mut tx_buf = [0u8; 64];
+        let mut tx_len = 0;
+        let mut address = 0;
+        let mut is_read = false;
+        let mut resp_offset = 0;
+        loop {
+            match buf.next() {
+                Some(b' ') | Some(b'\n') | Some(b'\r') | Some(b'\t') => {
+                    // ignore whitespace
+                }
+                Some(b'[') => {
+                    // start or repeated start
+                    // Here, we assume the user only sends a repeated start
+                    // if they're doing the write/read sequence, so we'll
+                    // flip the direction in the i2c peripheral when we stop
+                    // doing write bytes and start doing reads.  We assume
+                    // there's only one such transition.
+                }
+                Some(b']') => {
+                    // stop condition: send the buffer
+                    Self::send_recv(dap, address, &tx_buf[..tx_len], &mut rx_buf[..rx_count])?;
+                    for &b in &rx_buf[..rx_count] {
+                        resp_buf[resp_offset] = b'0';
+                        resp_buf[resp_offset + 1] = b'x';
+                        resp_buf[resp_offset + 2] = Self::hex_digit(b >> 4).unwrap();
+                        resp_buf[resp_offset + 3] = Self::hex_digit(b & 0xf).unwrap();
+                        resp_buf[resp_offset + 4] = b' ';
+                        resp_offset += 5;
+                    }
+                    if resp_offset > 0 {
+                        resp_offset -= 1;
+                    }
+                    return Ok(Some(resp_offset));
+                }
+                Some(b'r') => {
+                    let mut peek = buf.clone();
+                    if let (Some(b':'), Some(digit)) = (peek.next(), peek.next()) {
+                        // we accept "r:N" for single hex digit N, meaning
+                        // "receive N bytes"
+                        if let Some(n) = Self::hex_val(digit) {
+                            rx_count += usize::from(n);
+                        } // but if it's not a valid hex digit, skip it all
+                        *buf = peek;
+                    } else {
+                        rx_count += 1;
+                    }
+                }
+                Some(b'0') => {
+                    let mut peek = buf.clone();
+                    if let (Some(b'x'), Some(h), Some(l)) = (
+                        peek.next(),
+                        peek.next().map(Self::hex_val).flatten(),
+                        peek.next().map(Self::hex_val).flatten(),
+                    ) {
+                        let val = (h << 4) | l;
+                        if tx_len == 0 && !is_read && address == 0 {
+                            address = val >> 1;
+                            is_read = (val & 1) != 0;
+                        } else if tx_len < tx_buf.len() {
+                            tx_buf[tx_len] = val;
+                            tx_len += 1;
+                        }
+                        *buf = peek;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    break;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn interrupt<F: FnOnce(&LineCoding), const M: usize, const N: usize>(
+        &mut self,
+        bus_pirate_p: &mut bbqueue::Producer<'static, M>,
         queues: &mut crate::setup::VCPQueues<'static, N>,
         interrupt: rp2040_hal::pac::Interrupt,
         update_baud: F,
@@ -262,15 +542,33 @@ impl ProbeUsb {
         }
 
         #[cfg(feature = "usb-serial-reboot")]
-        match self.debug.read(&mut buf) {
-            Ok(read_data) => {
-                if &buf[..read_data] == &0xDABAD000u32.to_be_bytes() {
-                    rp2040_hal::rom_data::reset_to_usb_boot(0, 0);
+        match bus_pirate_p.grant_exact(self.debug.packet_size().into()) {
+            Ok(mut grant) => {
+                match self.debug.read(&mut buf) {
+                    Ok(read_data) => {
+                        let read = &buf[..read_data];
+                        if read == &0xDABAD000u32.to_be_bytes() {
+                            rp2040_hal::rom_data::reset_to_usb_boot(0, 0);
+                        }
+                        // The magic baud rate is almost pi (just missing a 1 digit), and is also
+                        // 0x12c04d8d, i.e. "I2C0"
+                        if self.serial.base.line_coding().data_rate() == 314592653 {
+                            grant.buf()[..read_data].copy_from_slice(&read[..read_data]);
+                            grant.commit(read_data);
+                        }
+                    }
+                    Err(UsbError::WouldBlock) => {}
+                    Err(e) => {
+                        error!("Debug Interface ep read: {:?}", defmt::Debug2Format(&e));
+                    }
                 }
             }
-            Err(UsbError::WouldBlock) => {}
-            Err(e) => {
-                error!("Debug Interface ep read: {}", defmt::Debug2Format(&e));
+            Err(bbqueue::Error::InsufficientSize) => {
+                // If the low priority caller hasn't gotten a chance to finish yet, NAK the USB
+                // packets until it does.
+            }
+            Err(_) => {
+                defmt::unreachable!();
             }
         }
 
@@ -289,5 +587,9 @@ impl ProbeUsb {
         self.dap_v2
             .write_packet(data)
             .expect("DAPv2 EP write failed");
+    }
+
+    pub fn bus_pirate_reply(&mut self, reply: &[u8]) -> UsbResult<usize> {
+        self.debug.write(reply)
     }
 }

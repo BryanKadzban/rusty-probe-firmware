@@ -1,13 +1,10 @@
 use crate::{
-    setup::{DirSwclkPin, DirSwdioPin, ResetPin, SwclkPin, SwdioPin},
+    setup::{ResetPin, SwclkPin, SwdioPin},
     systick_delay::Delay,
 };
 use dap_rs::{swj::Dependencies, *};
 use defmt::trace;
-use embedded_hal::{
-    delay::DelayNs,
-    digital::{OutputPin, PinState},
-};
+use embedded_hal::{delay::DelayNs, digital::PinState};
 
 pub struct Context {
     max_frequency: u32,
@@ -15,11 +12,11 @@ pub struct Context {
     cycles_per_us: u32,
     half_period_ticks: u32,
     delay: &'static Delay,
-    swdio: SwdioPin,
-    swclk: SwclkPin,
+    i2c1: Option<rp2040_hal::pac::I2C1>,
+    swdio: Option<SwdioPin>,
+    swclk: Option<SwclkPin>,
     nreset: ResetPin,
-    dir_swdio: DirSwdioPin,
-    dir_swclk: DirSwclkPin,
+    resets: Option<rp2040_hal::pac::RESETS>,
 }
 
 impl defmt::Format for Context {
@@ -50,39 +47,70 @@ impl core::fmt::Debug for Context {
 impl Context {
     fn swdio_to_input(&mut self) {
         defmt::trace!("SWDIO -> input");
-        self.dir_swdio.set_low().ok();
-        self.swdio.into_input();
+        self.swdio.as_mut().unwrap().into_input();
     }
 
     fn swdio_to_output(&mut self) {
         defmt::trace!("SWDIO -> output");
-        self.swdio.into_output_in_state(PinState::High);
-        self.dir_swdio.set_high().ok();
+        self.swdio
+            .as_mut()
+            .unwrap()
+            .into_output_in_state(PinState::High);
     }
 
     fn swclk_to_input(&mut self) {
         defmt::trace!("SWCLK -> input");
-        self.dir_swclk.set_low().ok();
-        self.swclk.into_input();
+        self.swclk.as_mut().unwrap().into_input();
     }
 
     fn swclk_to_output(&mut self) {
         defmt::trace!("SWCLK -> output");
-        self.swclk.into_output_in_state(PinState::High);
-        self.dir_swclk.set_high().ok();
+        self.swclk
+            .as_mut()
+            .unwrap()
+            .into_output_in_state(PinState::High);
+    }
+
+    pub fn take_pins(
+        &mut self,
+    ) -> (
+        rp2040_hal::pac::I2C1,
+        SwdioPin,
+        SwclkPin,
+        rp2040_hal::pac::RESETS,
+        u32,
+    ) {
+        (
+            self.i2c1.take().unwrap(),
+            self.swdio.take().unwrap(),
+            self.swclk.take().unwrap(),
+            self.resets.take().unwrap(),
+            self.cpu_frequency,
+        )
+    }
+
+    pub fn give_pins(
+        &mut self,
+        i2c1: rp2040_hal::pac::I2C1,
+        io: SwdioPin,
+        ck: SwclkPin,
+        resets: rp2040_hal::pac::RESETS,
+    ) {
+        self.i2c1 = Some(i2c1);
+        self.swdio = Some(io);
+        self.swclk = Some(ck);
+        self.resets = Some(resets);
     }
 
     fn from_pins(
+        i2c1: rp2040_hal::pac::I2C1,
         swdio: SwdioPin,
         swclk: SwclkPin,
         nreset: ResetPin,
-        mut dir_swdio: DirSwdioPin,
-        mut dir_swclk: DirSwclkPin,
         cpu_frequency: u32,
         delay: &'static Delay,
+        resets: rp2040_hal::pac::RESETS,
     ) -> Self {
-        dir_swdio.set_low().ok();
-        dir_swclk.set_low().ok();
         defmt::trace!("SWCLK -> input");
         defmt::trace!("SWDIO -> input");
 
@@ -94,11 +122,11 @@ impl Context {
             cycles_per_us: cpu_frequency / 1_000_000,
             half_period_ticks,
             delay,
-            swdio,
-            swclk,
+            i2c1: Some(i2c1),
+            swdio: Some(swdio),
+            swclk: Some(swclk),
             nreset,
-            dir_swdio,
-            dir_swclk,
+            resets: Some(resets),
         }
     }
 }
@@ -108,18 +136,18 @@ impl swj::Dependencies<Swd, Jtag> for Context {
         if mask.contains(swj::Pins::SWCLK) {
             self.swclk_to_output();
             if output.contains(swj::Pins::SWCLK) {
-                self.swclk.set_high();
+                self.swclk.as_mut().unwrap().set_high();
             } else {
-                self.swclk.set_low();
+                self.swclk.as_mut().unwrap().set_low();
             }
         }
 
         if mask.contains(swj::Pins::SWDIO) {
             self.swdio_to_output();
             if output.contains(swj::Pins::SWDIO) {
-                self.swdio.set_high();
+                self.swdio.as_mut().unwrap().set_high();
             } else {
-                self.swdio.set_low();
+                self.swdio.as_mut().unwrap().set_low();
             }
         }
 
@@ -140,9 +168,9 @@ impl swj::Dependencies<Swd, Jtag> for Context {
             // If a pin is selected, make sure its output equals the desired output state, or else
             // continue waiting.
             let swclk_not_in_desired_state = mask.contains(swj::Pins::SWCLK)
-                && output.contains(swj::Pins::SWCLK) != self.swclk.is_high();
+                && output.contains(swj::Pins::SWCLK) != self.swclk.as_mut().unwrap().is_high();
             let swdio_not_in_desired_state = mask.contains(swj::Pins::SWDIO)
-                && output.contains(swj::Pins::SWDIO) != self.swdio.is_high();
+                && output.contains(swj::Pins::SWDIO) != self.swdio.as_mut().unwrap().is_high();
             let nreset_not_in_desired_state = mask.contains(swj::Pins::NRESET)
                 && output.contains(swj::Pins::NRESET) != self.nreset.is_high();
 
@@ -158,9 +186,9 @@ impl swj::Dependencies<Swd, Jtag> for Context {
 
         let mut ret = swj::Pins::empty();
         self.swclk_to_input();
-        ret.set(swj::Pins::SWCLK, self.swclk.is_high());
+        ret.set(swj::Pins::SWCLK, self.swclk.as_mut().unwrap().is_high());
         self.swdio_to_input();
-        ret.set(swj::Pins::SWDIO, self.swdio.is_high());
+        ret.set(swj::Pins::SWDIO, self.swdio.as_mut().unwrap().is_high());
         self.nreset.into_input();
         ret.set(swj::Pins::NRESET, self.nreset.is_high());
 
@@ -190,13 +218,13 @@ impl swj::Dependencies<Swd, Jtag> for Context {
                 let bit = byte & 1;
                 byte >>= 1;
                 if bit != 0 {
-                    self.swdio.set_high();
+                    self.swdio.as_mut().unwrap().set_high();
                 } else {
-                    self.swdio.set_low();
+                    self.swdio.as_mut().unwrap().set_low();
                 }
-                self.swclk.set_low();
+                self.swclk.as_mut().unwrap().set_low();
                 last = self.delay.delay_ticks_from_last(half_period_ticks, last);
-                self.swclk.set_high();
+                self.swclk.as_mut().unwrap().set_high();
                 last = self.delay.delay_ticks_from_last(half_period_ticks, last);
             }
             bits -= frame_bits;
@@ -459,16 +487,16 @@ impl Swd {
     #[inline(always)]
     fn write_bit(&mut self, bit: u8, last: &mut u32) {
         if bit != 0 {
-            self.0.swdio.set_high();
+            self.0.swdio.as_mut().unwrap().set_high();
         } else {
-            self.0.swdio.set_low();
+            self.0.swdio.as_mut().unwrap().set_low();
         }
 
         let half_period_ticks = self.0.half_period_ticks;
 
-        self.0.swclk.set_low();
+        self.0.swclk.as_mut().unwrap().set_low();
         *last = self.0.delay.delay_ticks_from_last(half_period_ticks, *last);
-        self.0.swclk.set_high();
+        self.0.swclk.as_mut().unwrap().set_high();
         *last = self.0.delay.delay_ticks_from_last(half_period_ticks, *last);
     }
 
@@ -476,10 +504,10 @@ impl Swd {
     fn read_bit(&mut self, last: &mut u32) -> u8 {
         let half_period_ticks = self.0.half_period_ticks;
 
-        self.0.swclk.set_low();
+        self.0.swclk.as_mut().unwrap().set_low();
         *last = self.0.delay.delay_ticks_from_last(half_period_ticks, *last);
-        let bit = self.0.swdio.is_high() as u8;
-        self.0.swclk.set_high();
+        let bit = self.0.swdio.as_mut().unwrap().is_high() as u8;
+        self.0.swclk.as_mut().unwrap().set_high();
         *last = self.0.delay.delay_ticks_from_last(half_period_ticks, *last);
 
         bit
@@ -554,24 +582,16 @@ impl DelayNs for Wait {
 #[inline(always)]
 pub fn create_dap(
     version_string: &'static str,
+    i2c1: rp2040_hal::pac::I2C1,
     swdio: SwdioPin,
     swclk: SwclkPin,
     nreset: ResetPin,
-    dir_swdio: DirSwdioPin,
-    dir_swclk: DirSwclkPin,
     cpu_frequency: u32,
     delay: &'static Delay,
     leds: crate::leds::HostStatusToken,
+    resets: rp2040_hal::pac::RESETS,
 ) -> crate::setup::DapHandler {
-    let context = Context::from_pins(
-        swdio,
-        swclk,
-        nreset,
-        dir_swdio,
-        dir_swclk,
-        cpu_frequency,
-        delay,
-    );
+    let context = Context::from_pins(i2c1, swdio, swclk, nreset, cpu_frequency, delay, resets);
     let wait = Wait::new(delay);
     let swo = None;
 
