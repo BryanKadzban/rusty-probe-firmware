@@ -4,12 +4,12 @@ use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::Poll;
 
 use dap_rs::dap::DapLeds;
-use embedded_hal::digital::OutputPin;
 use rtic_common::waker_registration::CriticalSectionWakerRegistration;
 use rtic_monotonics::fugit::ExtU64;
 use rtic_monotonics::Monotonic;
+use smart_leds::{SmartLedsWrite, RGB8};
 
-use crate::setup::{LedBluePin, LedGreenPin, LedRedPin, Mono};
+use crate::setup::Mono;
 
 #[derive(Debug, Clone, Copy, PartialEq, defmt::Format)]
 enum HostStatus {
@@ -51,82 +51,68 @@ impl From<NonZeroU8> for HostStatus {
 }
 
 pub struct BoardLeds {
-    red: LedRedPin,
-    green: LedGreenPin,
-    blue: LedBluePin,
-    rgb: (bool, bool, bool),
+    led_driver: crate::setup::Ws2812Driver,
+    rgb: RGB8,
 }
 
 impl BoardLeds {
-    pub fn new(red: LedRedPin, green: LedGreenPin, blue: LedBluePin) -> Self {
+    pub fn new(led_driver: crate::setup::Ws2812Driver) -> Self {
         let mut me = Self {
-            red,
-            green,
-            blue,
-            rgb: (false, false, false),
+            led_driver,
+            rgb: RGB8::new(0, 0, 0),
         };
-        me.rgb(false, false, false);
+        me.drive();
         me
     }
 
-    fn set_red(&mut self, level: bool) {
-        self.red.set_state((!level).into()).ok();
+    fn drive(&mut self) {
+        let _ = self.led_driver.write([self.rgb].iter().copied());
     }
 
-    fn set_green(&mut self, level: bool) {
-        self.green.set_state((!level).into()).ok();
-    }
-
-    fn set_blue(&mut self, level: bool) {
-        self.blue.set_state((!level).into()).ok();
-    }
-
-    pub fn state(&self) -> (bool, bool, bool) {
+    pub fn state(&self) -> RGB8 {
         self.rgb
     }
 
-    pub fn rgb(&mut self, r: bool, g: bool, b: bool) {
-        self.rgb = (r, g, b);
-        self.set_red(r);
-        self.set_green(g);
-        self.set_blue(b);
+    pub fn rgb(&mut self, r: u8, g: u8, b: u8) {
+        self.rgb = (r, g, b).into();
+        self.drive();
     }
 
     pub fn red(&mut self) {
-        self.rgb(true, false, false);
+        self.rgb(0xff, 0, 0);
     }
 
     /// R + G = yellow
     pub fn yellow(&mut self) {
-        self.rgb(true, true, false);
+        self.rgb(0xff, 0xff, 0);
     }
 
     pub fn green(&mut self) {
-        self.rgb(false, true, false);
+        self.rgb(0, 0xff, 0);
     }
 
     // G + B = light blue
     pub fn light_blue(&mut self) {
-        self.rgb(false, true, true);
+        self.rgb(0, 0xff, 0xff);
     }
 
     pub fn blue(&mut self) {
-        self.rgb(false, false, true);
+        self.rgb(0, 0, 0xff);
     }
 
     // R + B = purple-ish
     pub fn pink(&mut self) {
-        self.rgb(true, false, true);
+        self.rgb(0xff, 0, 0xff);
     }
 
     // R + G + B = white/purple
     pub fn white(&mut self) {
-        self.rgb(true, true, true);
+        self.rgb(0xff, 0xff, 0xff);
     }
 
     /// Off
     pub fn off(&mut self) {
-        self.rgb(false, false, false);
+        self.rgb(0, 0, 0);
     }
 }
 

@@ -8,17 +8,18 @@ use core::mem::MaybeUninit;
 use dap_rs::usb_device::class_prelude::UsbBusAllocator;
 use embedded_hal::digital::{InputPin, OutputPin, StatefulOutputPin};
 use replace_with::replace_with_or_abort_unchecked;
-use rp2040_hal::gpio::bank0::{
-    Gpio0, Gpio1, Gpio16, Gpio17, Gpio26, Gpio27, Gpio28, Gpio29, Gpio6, Gpio7,
-};
+use rp2040_hal::gpio::bank0::{Gpio0, Gpio1, Gpio12, Gpio16, Gpio17, Gpio26, Gpio6, Gpio7};
 use rp2040_hal::gpio::{
-    FunctionSio, FunctionSioInput, FunctionSioOutput, FunctionUart, PinId, PinState, PullDown,
-    PullNone, PullType, SioOutput, ValidFunction,
+    FunctionPio0, FunctionSioInput, FunctionSioOutput, FunctionUart, PinId, PinState, PullDown,
+    PullNone, PullType, ValidFunction,
 };
 use rp2040_hal::{
     clocks::init_clocks_and_plls,
+    fugit::{MicrosDurationU32, TimerInstantU64},
     gpio::{OutputDriveStrength, OutputSlewRate, Pin, Pins},
-    pac, rom_data,
+    pac,
+    pio::{PIOExt, SM0},
+    rom_data,
     usb::UsbBus,
     watchdog::Watchdog,
     Clock, Sio,
@@ -37,9 +38,8 @@ pub type TdoSwoPin = DynPin<Gpio16, PullDown>;
 pub type TdiPin = DynPin<Gpio17, PullDown>;
 pub type VcpTxPin = Pin<Gpio0, FunctionUart, PullNone>;
 pub type VcpRxPin = Pin<Gpio1, FunctionUart, PullNone>;
-pub type LedGreenPin = Pin<Gpio27, FunctionSio<SioOutput>, PullDown>;
-pub type LedRedPin = Pin<Gpio28, FunctionSio<SioOutput>, PullDown>;
-pub type LedBluePin = Pin<Gpio29, FunctionSio<SioOutput>, PullDown>;
+pub type Ws2812Pin = Pin<Gpio12, FunctionPio0, PullNone>;
+pub type Ws2812Driver = ws2812_pio::Ws2812<pac::PIO0, SM0, MonoCountDown, Ws2812Pin>;
 pub type VCPDevice = pac::UART0;
 pub type VCPPins = (VcpTxPin, VcpRxPin);
 
@@ -66,6 +66,35 @@ impl<'a, const N: usize> VCPQueues<'a, N> {
             usb_to_uart_c: c1,
             uart_to_usb_p: p2,
             uart_to_usb_c: c2,
+        }
+    }
+}
+
+pub struct MonoCountDown {
+    // Mono runs at 1MHz
+    wait_until: TimerInstantU64<1_000_000>,
+}
+
+impl MonoCountDown {
+    fn new() -> Self {
+        Self {
+            wait_until: Mono::now(),
+        }
+    }
+}
+
+impl embedded_hal_02::timer::CountDown for MonoCountDown {
+    type Time = MicrosDurationU32;
+
+    fn start<T: Into<Self::Time>>(&mut self, count: T) {
+        self.wait_until = Mono::now() + count.into();
+    }
+
+    fn wait(&mut self) -> nb::Result<(), void::Void> {
+        if Mono::now() >= self.wait_until {
+            Ok(())
+        } else {
+            Err(nb::Error::WouldBlock)
         }
     }
 }
@@ -134,13 +163,8 @@ pub fn setup<'a, const N: usize>(
 
     // enable ws2812 led
     pins.gpio11.into_push_pull_output().set_high();
-    // XXX: set up PIO for the ws2812
-    let mut led_green = pins.gpio27.into_push_pull_output();
-    led_green.set_high().ok();
-    let mut led_red = pins.gpio28.into_push_pull_output();
-    led_red.set_high().ok();
-    let mut led_blue = pins.gpio29.into_push_pull_output();
-    led_blue.set_high().ok();
+    // set up PIO for the ws2812
+    let (mut pio, sm0, _, _, _) = pac.PIO0.split(&mut resets);
 
     // Enable ADC
     // let adc = Adc::new(pac.ADC, &mut resets);
@@ -208,7 +232,14 @@ pub fn setup<'a, const N: usize>(
     let git_version: &'static str = git_version::git_version!();
     let delay = delay.write(Delay::new(core.SYST, clocks.system_clock.freq().raw()));
 
-    let board_leds = BoardLeds::new(led_red, led_green, led_blue);
+    let driver: Ws2812Driver = ws2812_pio::Ws2812::new(
+        pins.gpio12.into_function().into_pull_type(),
+        &mut pio,
+        sm0,
+        clocks.peripheral_clock.freq(),
+        MonoCountDown::new(),
+    );
+    let board_leds = BoardLeds::new(driver);
     let mut led_manager = LedManager::new(board_leds);
     let host_status_token = led_manager.host_status_token();
 
