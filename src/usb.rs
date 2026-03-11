@@ -190,6 +190,7 @@ pub struct ProbeUsb {
     dap_v2: CmsisDapV2<'static, UsbBus>,
     serial: CdcAcmTracking<'static, UsbBus>,
     debug: DebugInterface<'static, UsbBus>,
+    leds: crate::leds::HostStatusToken,
 }
 
 const MANUFACTURER: &'static str = "Probe-rs development team";
@@ -199,6 +200,7 @@ impl ProbeUsb {
     #[inline(always)]
     pub fn new(
         usb_bus: &'static UsbBusAllocator<UsbBus>,
+        leds: crate::leds::HostStatusToken,
         #[cfg(feature = "defmt-bbq")] defmt_consumer: defmt_brtt::DefmtConsumer,
     ) -> Self {
         let winusb = MicrosoftDescriptors;
@@ -249,6 +251,7 @@ impl ProbeUsb {
             dap_v2,
             serial,
             debug,
+            leds,
         }
     }
 
@@ -419,6 +422,7 @@ impl ProbeUsb {
                     // there's only one such transition.
                 }
                 Some(b']') => {
+                    self.leds.record_i2c();
                     // stop condition: send the buffer
                     Self::send_recv(dap, address, &tx_buf[..tx_len], &mut rx_buf[..rx_count])?;
                     for &b in &rx_buf[..rx_count] {

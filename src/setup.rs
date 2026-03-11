@@ -152,12 +152,6 @@ pub fn setup<'a, const N: usize>(
         copyright
     );
 
-    let probe_usb = ProbeUsb::new(
-        &usb_bus,
-        #[cfg(feature = "defmt-bbq")]
-        consumer,
-    );
-
     let sio = Sio::new(pac.SIO);
     let pins = Pins::new(pac.IO_BANK0, pac.PADS_BANK0, sio.gpio_bank0, &mut resets);
 
@@ -248,6 +242,13 @@ pub fn setup<'a, const N: usize>(
         (vcp_tx, vcp_rx),
         &mut resets,
         clocks.peripheral_clock.freq(),
+    );
+
+    let probe_usb = ProbeUsb::new(
+        &usb_bus,
+        led_manager.host_status_token(),
+        #[cfg(feature = "defmt-bbq")]
+        consumer,
     );
 
     Mono::start(pac.TIMER, &mut resets);

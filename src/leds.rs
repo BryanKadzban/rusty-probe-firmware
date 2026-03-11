@@ -2,6 +2,7 @@ use core::marker::PhantomData;
 use core::num::NonZeroU8;
 use core::sync::atomic::{AtomicU8, Ordering};
 use core::task::Poll;
+use portable_atomic::{AtomicBool, Ordering as PAOrdering};
 
 use dap_rs::dap::DapLeds;
 use rtic_common::waker_registration::CriticalSectionWakerRegistration;
@@ -132,6 +133,7 @@ pub enum Vtarget {
 /// * Host Connected: Yellow
 /// * Not running: blue
 /// * Running: green
+/// * 50ms after starting an I2C transaction: cyan
 ///
 /// After each state change a short delay is introduced to ensure that
 /// the color can be noticed, unless it updates to a new state other than
@@ -158,6 +160,11 @@ impl LedManager {
     fn host_status_storage() -> &'static AtomicU8 {
         static HOST_STATUS_STORAGE: AtomicU8 = AtomicU8::new(0);
         &HOST_STATUS_STORAGE
+    }
+
+    fn i2c_active_storage() -> &'static AtomicBool {
+        static I2C_ACTIVE_STORAGE: AtomicBool = AtomicBool::new(false);
+        &I2C_ACTIVE_STORAGE
     }
 
     fn current_host_status() -> Option<HostStatus> {
@@ -214,6 +221,15 @@ impl LedManager {
         Self::waker().wake();
     }
 
+    pub fn i2c_active() -> bool {
+        Self::i2c_active_storage().load(PAOrdering::Relaxed)
+    }
+
+    pub fn set_i2c_active(active: Option<bool>) {
+        Self::i2c_active_storage().store(active.unwrap_or(false), PAOrdering::Relaxed);
+        Self::waker().wake();
+    }
+
     fn set(&mut self) -> bool {
         let current_vtarget = Self::current_vtarget();
         let current_host_status = Self::current_host_status();
@@ -249,16 +265,26 @@ impl LedManager {
     }
 
     async fn update(&mut self) {
+        use futures_util::{future::select, pin_mut};
+
+        let old_i2c_active = Self::i2c_active_storage().swap(false, PAOrdering::Relaxed);
+        if old_i2c_active {
+            self.leds.light_blue();
+            let wait = self.wait_for_change();
+            pin_mut!(wait);
+            let timeout = Mono::delay(50.millis());
+            pin_mut!(timeout);
+            let _ = select(wait, timeout).await;
+            return;
+        }
         let is_activity = self.set();
         if is_activity {
-            use futures_util::{future::select, pin_mut};
-
             // Wait for a little bit so the status can actually be seen, unless
             // it changes to another non-idle state.
 
             let wait_for_nonactive_status = async {
                 loop {
-                    let (new_status, _) = self.wait_for_change().await;
+                    let new_status = self.wait_for_change().await;
                     if new_status != Some(HostStatus::Connected(false))
                         && new_status != Some(HostStatus::Running(false))
                     {
@@ -278,7 +304,7 @@ impl LedManager {
     }
 
     #[must_use]
-    async fn wait_for_change(&mut self) -> (Option<HostStatus>, Option<Vtarget>) {
+    async fn wait_for_change(&mut self) -> Option<HostStatus> {
         let current_vtarget = Self::current_vtarget();
         let current_host_status = Self::current_host_status();
 
@@ -289,15 +315,18 @@ impl LedManager {
             let new_vtarget = Self::current_vtarget();
             let new_host_status = Self::current_host_status();
 
-            if new_vtarget != current_vtarget {
+            if Self::i2c_active() {
+                // just wake up the loop
+                Poll::Ready(new_host_status)
+            } else if new_vtarget != current_vtarget {
                 // A change in Vtarget means that a cable was re- or disconnected, in
                 // which case knowing the core status is impossible, so we just reset
                 // it to the default.
                 Self::set_host_status(None);
 
-                Poll::Ready((new_host_status, new_vtarget))
+                Poll::Ready(new_host_status)
             } else if new_host_status != current_host_status {
-                Poll::Ready((new_host_status, new_vtarget))
+                Poll::Ready(new_host_status)
             } else {
                 Poll::Pending
             }
@@ -318,6 +347,12 @@ impl LedManager {
 #[derive(Debug, Clone, Copy)]
 pub struct HostStatusToken {
     _phantom: PhantomData<()>,
+}
+
+impl HostStatusToken {
+    pub fn record_i2c(&mut self) {
+        LedManager::set_i2c_active(Some(true));
+    }
 }
 
 impl DapLeds for HostStatusToken {
