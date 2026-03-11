@@ -10,13 +10,12 @@ use embedded_hal::digital::{InputPin, OutputPin, StatefulOutputPin};
 use replace_with::replace_with_or_abort_unchecked;
 use rp2040_hal::gpio::bank0::{Gpio0, Gpio1, Gpio12, Gpio16, Gpio17, Gpio26, Gpio6, Gpio7};
 use rp2040_hal::gpio::{
-    FunctionPio0, FunctionSioInput, FunctionSioOutput, FunctionUart, PinId, PinState, PullDown,
-    PullNone, PullType, ValidFunction,
+    FunctionPio0, FunctionSioInput, FunctionSioOutput, FunctionUart, OutputDriveStrength,
+    OutputSlewRate, Pin, PinId, PinState, Pins, PullDown, PullNone, PullType, ValidFunction,
 };
 use rp2040_hal::{
     clocks::init_clocks_and_plls,
     fugit::{MicrosDurationU32, TimerInstantU64},
-    gpio::{OutputDriveStrength, OutputSlewRate, Pin, Pins},
     pac,
     pio::{PIOExt, SM0},
     rom_data,
