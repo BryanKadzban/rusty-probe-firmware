@@ -9,7 +9,11 @@ mod app {
     use dap_rs::usb_device::class_prelude::*;
     use rp2040_hal::usb::UsbBus;
     use rtic_monotonics::rp2040::prelude::*;
-    use rusty_probe::{leds::LedManager, serial::VirtualComPort, setup::*};
+    use rusty_probe::{
+        leds::{LedManager, Vtarget},
+        serial::VirtualComPort,
+        setup::*,
+    };
 
     const VCP_QUEUE_SIZE: usize = 4096;
     const BUS_PIRATE_QUEUE_SIZE: usize = 256;
@@ -38,7 +42,7 @@ mod app {
         bus_pirate: bbqueue::BBBuffer<BUS_PIRATE_QUEUE_SIZE> = bbqueue::BBBuffer::new(),
     ])]
     fn init(cx: init::Context) -> (Shared, Local) {
-        let (leds, probe_usb, dap_handler, vcp, queues) = setup(
+        let (leds, probe_usb, dap_handler, vcp, queues, reader) = setup(
             cx.device,
             cx.core,
             cx.local.usb_bus,
@@ -53,6 +57,8 @@ mod app {
         log_pump::spawn().ok();
 
         led_driver::spawn(leds).ok();
+
+        vcc_reader::spawn(reader).ok();
 
         (
             Shared {
@@ -79,6 +85,21 @@ mod app {
             ctx.shared
                 .probe_usb
                 .lock(|probe_usb| probe_usb.flush_logs());
+            Mono::delay(100.millis()).await;
+        }
+    }
+
+    #[task]
+    async fn vcc_reader(_: vcc_reader::Context, mut reader: VccReader) {
+        loop {
+            if reader.read_mv() > 3000 {
+                LedManager::set_current_vtarget(Some(Vtarget::Voltage3V3));
+            } else {
+                // 1.8V here is a lie, but at least this way when it's disconnected
+                // we'll still get an LED
+                LedManager::set_current_vtarget(Some(Vtarget::Voltage1V8));
+            }
+
             Mono::delay(100.millis()).await;
         }
     }

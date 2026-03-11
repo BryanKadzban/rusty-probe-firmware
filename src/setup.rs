@@ -7,8 +7,10 @@ use bbqueue::{BBBuffer, Consumer, Producer};
 use core::mem::MaybeUninit;
 use dap_rs::usb_device::class_prelude::UsbBusAllocator;
 use embedded_hal::digital::{InputPin, OutputPin, StatefulOutputPin};
+use embedded_hal_02::adc::OneShot;
 use replace_with::replace_with_or_abort_unchecked;
-use rp2040_hal::gpio::bank0::{Gpio0, Gpio1, Gpio12, Gpio16, Gpio17, Gpio26, Gpio6, Gpio7};
+use rp2040_hal::adc::AdcPin;
+use rp2040_hal::gpio::bank0::{Gpio0, Gpio1, Gpio12, Gpio16, Gpio17, Gpio26, Gpio29, Gpio6, Gpio7};
 use rp2040_hal::gpio::{
     FunctionPio0, FunctionSioInput, FunctionSioOutput, FunctionUart, OutputDriveStrength,
     OutputSlewRate, Pin, PinId, PinState, Pins, PullDown, PullNone, PullType, ValidFunction,
@@ -21,7 +23,7 @@ use rp2040_hal::{
     rom_data,
     usb::UsbBus,
     watchdog::Watchdog,
-    Clock, Sio,
+    Adc, Clock, Sio,
 };
 use rtic_monotonics::rp2040::prelude::*;
 
@@ -41,6 +43,7 @@ pub type Ws2812Pin = Pin<Gpio12, FunctionPio0, PullNone>;
 pub type Ws2812Driver = ws2812_pio::Ws2812<pac::PIO0, SM0, MonoCountDown, Ws2812Pin>;
 pub type VCPDevice = pac::UART0;
 pub type VCPPins = (VcpTxPin, VcpRxPin);
+pub type AdcPinType = Pin<Gpio29, FunctionSioInput, PullNone>;
 
 /// The linker will place this boot block at the start of our program image. We
 /// need this to help the ROM bootloader get our code up and running.
@@ -112,6 +115,7 @@ pub fn setup<'a, const N: usize>(
     DapHandler,
     VirtualComPort<VCPDevice, VCPPins>,
     VCPQueues<'a, N>,
+    VccReader,
 ) {
     let mut resets = pac.RESETS;
     let mut watchdog = Watchdog::new(pac.WATCHDOG);
@@ -160,18 +164,20 @@ pub fn setup<'a, const N: usize>(
     let (mut pio, sm0, _, _, _) = pac.PIO0.split(&mut resets);
 
     // Enable ADC
-    // let adc = Adc::new(pac.ADC, &mut resets);
+    let adc = Adc::new(pac.ADC, &mut resets);
 
     // Enable the temperature sense channel
     // let mut temperature_sensor = adc.enable_temp_sensor();
 
-    // Configure GPIO26 as an ADC input
-    // let adc_pin_0 = AdcPin::new(pins.gpio26.into_floating_input()).expect("Not an ADC pin");
+    // Configure GPIO29 as an ADC input
+    let adc_pin_0 = AdcPin::new(pins.gpio29.into_floating_input()).expect("Not an ADC pin");
+    // Output GND on GPIO28, next to it, for the low-pass input filter
+    pins.gpio28.into_push_pull_output().set_low();
 
-    // let adc = TargetVccReader {
-    //     pin: adc_pin_0,
-    //     adc,
-    // };
+    let reader = VccReader {
+        pin: adc_pin_0,
+        adc,
+    };
 
     // let pwm_slices = pwm::Slices::new(pac.PWM, &mut resets);
 
@@ -266,7 +272,7 @@ pub fn setup<'a, const N: usize>(
 
     let queues = VCPQueues::new(usb_to_uart, uart_to_usb);
 
-    (led_manager, probe_usb, dap_hander, vcp, queues)
+    (led_manager, probe_usb, dap_hander, vcp, queues, reader)
 }
 
 /// A simple Dynamic pin, meaning it can be output or input.
@@ -355,6 +361,19 @@ where
             DynPin::Input(p) => p.into_function(),
             DynPin::Output(p) => p.into_function(),
         }
+    }
+}
+
+pub struct VccReader {
+    pin: AdcPin<AdcPinType>,
+    adc: Adc,
+}
+
+impl VccReader {
+    pub fn read_mv(&mut self) -> u16 {
+        let raw: u16 = nb::block!(self.adc.read(&mut self.pin)).unwrap();
+
+        u16::try_from((u32::from(raw) * 3300) / 4095).expect("overflow u16")
     }
 }
 
