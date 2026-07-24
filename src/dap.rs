@@ -1,5 +1,5 @@
 use crate::{
-    setup::{ResetPin, SwclkPin, SwdioPin},
+    setup::{ResetPin, SwclkPin, SwclkPullDownPin, SwdioPin},
     systick_delay::Delay,
 };
 use dap_rs::{swj::Dependencies, *};
@@ -15,6 +15,7 @@ pub struct Context {
     i2c1: Option<rp2040_hal::pac::I2C1>,
     swdio: Option<SwdioPin>,
     swclk: Option<SwclkPin>,
+    swclk_pulldown: Option<SwclkPullDownPin>,
     nreset: ResetPin,
     resets: Option<rp2040_hal::pac::RESETS>,
 }
@@ -77,6 +78,7 @@ impl Context {
         rp2040_hal::pac::I2C1,
         SwdioPin,
         SwclkPin,
+        SwclkPullDownPin,
         rp2040_hal::pac::RESETS,
         u32,
     ) {
@@ -84,6 +86,7 @@ impl Context {
             self.i2c1.take().unwrap(),
             self.swdio.take().unwrap(),
             self.swclk.take().unwrap(),
+            self.swclk_pulldown.take().unwrap(),
             self.resets.take().unwrap(),
             self.cpu_frequency,
         )
@@ -94,11 +97,13 @@ impl Context {
         i2c1: rp2040_hal::pac::I2C1,
         io: SwdioPin,
         ck: SwclkPin,
+        ck_pulldown: SwclkPullDownPin,
         resets: rp2040_hal::pac::RESETS,
     ) {
         self.i2c1 = Some(i2c1);
         self.swdio = Some(io);
         self.swclk = Some(ck);
+        self.swclk_pulldown = Some(ck_pulldown);
         self.resets = Some(resets);
     }
 
@@ -106,6 +111,7 @@ impl Context {
         i2c1: rp2040_hal::pac::I2C1,
         swdio: SwdioPin,
         swclk: SwclkPin,
+        swclk_pulldown: SwclkPullDownPin,
         nreset: ResetPin,
         cpu_frequency: u32,
         delay: &'static Delay,
@@ -125,6 +131,7 @@ impl Context {
             i2c1: Some(i2c1),
             swdio: Some(swdio),
             swclk: Some(swclk),
+            swclk_pulldown: Some(swclk_pulldown),
             nreset,
             resets: Some(resets),
         }
@@ -585,13 +592,23 @@ pub fn create_dap(
     i2c1: rp2040_hal::pac::I2C1,
     swdio: SwdioPin,
     swclk: SwclkPin,
+    swclk_pulldown: SwclkPullDownPin,
     nreset: ResetPin,
     cpu_frequency: u32,
     delay: &'static Delay,
     leds: crate::leds::HostStatusToken,
     resets: rp2040_hal::pac::RESETS,
 ) -> crate::setup::DapHandler {
-    let context = Context::from_pins(i2c1, swdio, swclk, nreset, cpu_frequency, delay, resets);
+    let context = Context::from_pins(
+        i2c1,
+        swdio,
+        swclk,
+        swclk_pulldown,
+        nreset,
+        cpu_frequency,
+        delay,
+        resets,
+    );
     let wait = Wait::new(delay);
     let swo = None;
 

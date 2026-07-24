@@ -10,7 +10,9 @@ use embedded_hal::digital::{InputPin, OutputPin, StatefulOutputPin};
 use embedded_hal_02::adc::OneShot;
 use replace_with::replace_with_or_abort_unchecked;
 use rp2040_hal::adc::AdcPin;
-use rp2040_hal::gpio::bank0::{Gpio0, Gpio1, Gpio12, Gpio16, Gpio17, Gpio26, Gpio29, Gpio6, Gpio7};
+use rp2040_hal::gpio::bank0::{
+    Gpio0, Gpio1, Gpio12, Gpio16, Gpio17, Gpio26, Gpio27, Gpio29, Gpio6, Gpio7,
+};
 use rp2040_hal::gpio::{
     FunctionPio0, FunctionSioInput, FunctionSioOutput, FunctionUart, OutputDriveStrength,
     OutputSlewRate, Pin, PinId, PinState, Pins, PullDown, PullNone, PullType, ValidFunction,
@@ -44,6 +46,7 @@ pub type Ws2812Driver = ws2812_pio::Ws2812<pac::PIO0, SM0, MonoCountDown, Ws2812
 pub type VCPDevice = pac::UART0;
 pub type VCPPins = (VcpTxPin, VcpRxPin);
 pub type AdcPinType = Pin<Gpio29, FunctionSioInput, PullNone>;
+pub type SwclkPullDownPin = DynPin<Gpio27, PullNone>;
 
 /// The linker will place this boot block at the start of our program image. We
 /// need this to help the ROM bootloader get our code up and running.
@@ -173,6 +176,9 @@ pub fn setup<'a, const N: usize>(
     let adc_pin_0 = AdcPin::new(pins.gpio29.into_floating_input()).expect("Not an ADC pin");
     // Output GND on GPIO28, next to it, for the low-pass input filter
     pins.gpio28.into_push_pull_output().set_low();
+    // And GND on GPIO27, next in line as well, to enable a strong pulldown for SWCLK
+    let mut swclk_pulldown = pins.gpio27.into_push_pull_output().into_pull_type();
+    swclk_pulldown.set_low();
 
     let reader = VccReader {
         pin: adc_pin_0,
@@ -263,6 +269,7 @@ pub fn setup<'a, const N: usize>(
         pac.I2C1,
         DynPin::Input(io.into_pull_down_input()),
         DynPin::Input(ck.into_pull_down_input()),
+        DynPin::Output(swclk_pulldown),
         DynPin::Input(reset.into_floating_input()),
         clocks.system_clock.freq().raw(),
         delay,

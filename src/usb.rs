@@ -325,7 +325,7 @@ impl ProbeUsb {
         use rp2040_hal::{fugit, I2C};
 
         let ctx = dap.mutable_deps();
-        let (i2c1, swdio, swclk, mut resets, cpu_frequency) = ctx.take_pins();
+        let (i2c1, swdio, swclk, mut swclk_pulldown, mut resets, cpu_frequency) = ctx.take_pins();
 
         let cycles_per_usec = cpu_frequency / 1_000_000;
 
@@ -346,6 +346,9 @@ impl ProbeUsb {
         cortex_m::asm::delay(cycles_per_usec);
         swclk = clk.into_push_pull_output();
 
+        // disconnect the strong pulldown that swd needs
+        swclk_pulldown.into_input();
+
         let mut i2c = I2C::i2c1_with_external_pull_up(
             i2c1,
             swdio.into_function(),
@@ -364,10 +367,13 @@ impl ProbeUsb {
 
         let (i2c1, (sda, scl)) = i2c.free(&mut resets);
 
+        swclk_pulldown.into_output();
+
         ctx.give_pins(
             i2c1,
             DynPin::Input(sda.into_floating_input().into_pull_type()),
             DynPin::Input(scl.into_floating_input().into_pull_type()),
+            swclk_pulldown,
             resets,
         );
 
