@@ -140,22 +140,29 @@ mod app {
 
     #[task(priority = 1, shared = [ probe_usb ], local = [dap_handler, resp_buf: [u8; 64] = [0; 64], bus_pirate_c])]
     async fn dap_handler(ctx: dap_handler::Context, request: Option<dap_rs::usb::Request>) {
-        use dap_rs::{dap::DapVersion, usb::Request};
+        use dap_rs::usb::Request;
 
         let mut probe_usb = ctx.shared.probe_usb;
         let dap = ctx.local.dap_handler;
         let resp_buf = ctx.local.resp_buf;
 
+        let mut handle_vendor =
+            |req: &dap_rs::dap::Request, _resp: &mut dap_rs::dap::ResponseWriter| {
+                if let dap_rs::dap::Command::Vendor(0x81) = req.command {
+                    // adc
+                }
+            };
+
         match request {
             Some(Request::DAP1Command((report, n))) => {
-                let len = dap.process_command(&report[..n], resp_buf, DapVersion::V1);
+                let len = dap.process_command(&report[..n], resp_buf, &mut handle_vendor);
 
                 if len > 0 {
                     probe_usb.lock(|probe_usb| probe_usb.dap1_reply(&resp_buf[..len]));
                 }
             }
             Some(Request::DAP2Command((report, n))) => {
-                let len = dap.process_command(&report[..n], resp_buf, DapVersion::V2);
+                let len = dap.process_command(&report[..n], resp_buf, &mut handle_vendor);
 
                 if len > 0 {
                     probe_usb.lock(|probe_usb| probe_usb.dap2_reply(&resp_buf[..len]));

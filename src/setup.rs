@@ -275,6 +275,7 @@ pub fn setup<'a, const N: usize>(
         delay,
         host_status_token,
         resets,
+        64, // only because we don't reassemble multiple USB packets
     );
 
     let queues = VCPQueues::new(usb_to_uart, uart_to_usb);

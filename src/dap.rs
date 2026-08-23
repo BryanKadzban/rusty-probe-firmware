@@ -18,6 +18,8 @@ pub struct Context {
     swclk_pulldown: Option<SwclkPullDownPin>,
     nreset: ResetPin,
     resets: Option<rp2040_hal::pac::RESETS>,
+    jtag_config: jtag::Config,
+    swd_config: swd::Config,
 }
 
 impl defmt::Format for Context {
@@ -134,6 +136,8 @@ impl Context {
             swclk_pulldown: Some(swclk_pulldown),
             nreset,
             resets: Some(resets),
+            jtag_config: jtag::Config::new(&mut []),
+            swd_config: swd::Config::default(),
         }
     }
 }
@@ -256,6 +260,13 @@ impl swj::Dependencies<Swd, Jtag> for Context {
         self.swclk_to_input();
         self.nreset.into_input();
     }
+
+    fn swd_config(&mut self) -> &mut dap_rs::swd::Config {
+        &mut self.swd_config
+    }
+    fn jtag_config(&mut self) -> &mut dap_rs::jtag::Config {
+        &mut self.jtag_config
+    }
 }
 
 pub struct Jtag(Context);
@@ -273,15 +284,23 @@ impl From<Context> for Jtag {
 }
 
 impl jtag::Jtag<Context> for Jtag {
-    const AVAILABLE: bool = false;
-
-    fn sequences(&mut self, _data: &[u8], _rxbuf: &mut [u8]) -> u32 {
-        0
+    fn available(_: &Context) -> bool {
+        false
     }
+
+    fn config(&mut self) -> &mut jtag::Config {
+        self.0.jtag_config()
+    }
+
+    fn sequences(&mut self, _data: dap::Request, _rxbuf: &mut dap::ResponseWriter) {}
 
     fn set_clock(&mut self, max_frequency: u32) -> bool {
         self.0.process_swj_clock(max_frequency)
     }
+
+    fn sequence(&mut self, _: jtag::SequenceInfo, _: &[u8], _: &mut [u8]) {}
+
+    fn tms_sequence(&mut self, _: &[bool]) {}
 }
 
 #[derive(Debug, defmt::Format)]
@@ -305,7 +324,13 @@ impl From<Context> for Swd {
 }
 
 impl swd::Swd<Context> for Swd {
-    const AVAILABLE: bool = true;
+    fn available(_: &Context) -> bool {
+        true
+    }
+
+    fn config(&mut self) -> &mut swd::Config {
+        self.0.swd_config()
+    }
 
     fn read_inner(&mut self, apndp: swd::APnDP, a: swd::DPRegister) -> swd::Result<u32> {
         trace!("SWD read, apndp: {}, addr: {}", apndp, a,);
@@ -525,15 +550,21 @@ impl Swd {
 pub struct Swo {}
 
 impl swo::Swo for Swo {
-    fn set_transport(&mut self, _transport: swo::SwoTransport) {}
+    fn set_transport(&mut self, _transport: swo::SwoTransport) -> bool {
+        false
+    }
 
-    fn set_mode(&mut self, _mode: swo::SwoMode) {}
+    fn set_mode(&mut self, _mode: swo::SwoMode) -> bool {
+        false
+    }
 
     fn set_baudrate(&mut self, _baudrate: u32) -> u32 {
         0
     }
 
-    fn set_control(&mut self, _control: swo::SwoControl) {}
+    fn set_control(&mut self, _control: swo::SwoControl) -> bool {
+        false
+    }
 
     fn polling_data(&mut self, _buf: &mut [u8]) -> u32 {
         0
@@ -557,6 +588,7 @@ impl swo::Swo for Swo {
         swo::SwoSupport {
             uart: false,
             manchester: false,
+            streaming: false,
         }
     }
 
@@ -598,6 +630,7 @@ pub fn create_dap(
     delay: &'static Delay,
     leds: crate::leds::HostStatusToken,
     resets: rp2040_hal::pac::RESETS,
+    max_packet_size: u16,
 ) -> crate::setup::DapHandler {
     let context = Context::from_pins(
         i2c1,
@@ -610,9 +643,9 @@ pub fn create_dap(
         resets,
     );
     let wait = Wait::new(delay);
-    let swo = None;
+    let swo = Swo {};
 
     defmt::info!("Making dap interface with context: {}", context);
 
-    dap::Dap::new(context, leds, wait, swo, version_string)
+    dap::Dap::new(context, leds, wait, swo, version_string, max_packet_size)
 }
